@@ -21,11 +21,14 @@ import db
 import db_ai
 import db_files
 import db_finance
+import db_graph
 import db_hr
 import db_it
 import db_nlp
 import db_registrar
 import db_schedule
+import db_similarity
+import graph_ui
 from constants import (ACTIVE_INSTRUCTOR, ALLOWED_TYPES, DEPARTMENTS, DEPARTMENTS_SHORT, FUNDING,
                        FUNDING_RU, KIND_LABELS, KIND_PLURAL, MAX_COURSES, MAX_FILE_MB,
                        PASSWORD_RULES_TEXT, PAYMENT_METHODS, RELATIONSHIP_RU, RELATIONSHIPS,
@@ -377,7 +380,7 @@ def p_student_home():
          [("Личная информация", "student_info"), ("Оценки", "student_grades"),
           ("Материалы курсов", "student_materials"), ("Домашние задания", "student_homework"),
           ("Финансы", "student_finance"), ("Расписание", "student_schedule"),
-          ("Умный поиск", "student_search")])
+          ("Траектория обучения", "student_trajectory"), ("Умный поиск", "student_search")])
 
 
 def p_student_info():
@@ -427,7 +430,8 @@ def p_instructor_home():
                      f"Сегодня: {WEEKDAYS_RU[today.weekday()]}"],
          [("Личная информация", "instructor_info"), ("Предмет", "instructor_subject"),
           ("Материалы курса", "instructor_materials"), ("Домашние задания", "instructor_homework"),
-          ("Расписание", "instructor_schedule"), ("Умный поиск", "instructor_search")])
+          ("Расписание", "instructor_schedule"), ("Траектория курсов", "instructor_trajectory"),
+          ("Граф домашек", "instructor_graph"), ("Умный поиск", "instructor_search")])
 
 
 def p_instructor_info():
@@ -999,6 +1003,7 @@ def p_student_homework():
         return
     if status != "Active":
         st.info("Сдавать работы можно только при статусе «Активный».")
+    comments = q("hw_comments", db_similarity.student_comments, sid, default={})
     for a in items:
         kind, text = hw_status(a["deadline"], a["submission_id"], a["on_time"])
         with st.container(border=True):
@@ -1012,6 +1017,10 @@ def p_student_homework():
                 st.caption(f"Сдано: {fmt_dt(a['submitted_at'])} · {a['file_name']}")
                 file_button("Скачать мою работу", f"dl_s_{a['submission_id']}", db_files.open_submission,
                             "student", sid, a["submission_id"], file_name=a["file_name"])
+                for cm in comments.get(a["submission_id"], []):
+                    st.markdown(f'<div class="detail"><b>Комментарий преподавателя</b> · {esc(cm["author"])} · '
+                                f'{esc(fmt_dt(cm["created_at"]))}<br>{esc(cm["body"])}</div>',
+                                unsafe_allow_html=True)
             if status == "Active":
                 with st.form(f"hw_form_{a['assignment_id']}"):
                     up = st.file_uploader(f"Файл ({', '.join(ALLOWED_TYPES['homework'])})",
@@ -1689,11 +1698,309 @@ def p_reg_register():
     render_registration(student["id"], "reg_schedule", staff=ss.user)
 
 
+
+# ================================================ траектория и граф домашек ====
+
+def wide_page():
+    """Графам нужно больше места, чем узкой колонке остальных страниц."""
+    st.markdown('<style>.block-container, [data-testid="stMainBlockContainer"] '
+                '{max-width:1180px !important;}</style>', unsafe_allow_html=True)
+
+
+def _jump(key, value):
+    ss[key] = value
+
+
+def _on_traj_click():
+    code = graph_ui.picked(ss.get("traj_chart"))
+    if code:
+        ss["traj_pick"] = code
+
+
+def _chain_text(graph, codes):
+    return " → ".join(f"{k} ({graph['nodes'][k]['name']})" for k in codes if k in graph["nodes"])
+
+
+def render_trajectory(student_id=None):
+    wide_page()
+    title("Траектория обучения" if student_id else "Траектория курсов")
+    subtitle("Стрелка «A → B» значит: курс A нужно пройти до курса B. Нажми на курс на графике или выбери его "
+             "в списке — подсветятся все курсы «до» и «после». Данные из РУП КБТУ 2026–2027.", gray=True)
+    programs = q("programs", db_graph.list_programs, default=[])
+    if not programs:
+        st.info("Программы ещё не загружены: выполни SQL-обновление №7 в Neon (файл neon_update_7.sql).")
+        return
+    own = q("own_prog", db_graph.student_program_id, student_id) if student_id else None
+    ids = [p["program_id"] for p in programs]
+    k = st.selectbox("Образовательная программа", range(len(programs)),
+                     index=ids.index(own) if own in ids else 0, key="traj_prog",
+                     format_func=lambda i: f"{programs[i]['code']} · {programs[i]['name_ru']}")
+    prog = programs[k]
+    graph = q(f"graph_{prog['program_id']}", db_graph.load_program, prog["program_id"], default=None)
+    if not graph or not graph["nodes"]:
+        st.info("В этой программе пока нет курсов.")
+        return
+
+    if student_id and prog["program_id"] == own:
+        year = q("year", db_graph.student_year, student_id, default=1)
+        status = db_graph.student_statuses(graph, year)
+        st.caption(f"Цвета показывают твой прогресс ({year} курс): зелёный — пройден, розовый — идёт сейчас, "
+                   "синий — можно брать, серый — пока закрыт.")
+    else:
+        status = {c_: "plain" for c_ in graph["nodes"]}
+        if student_id:
+            st.caption("Это не твоя программа, поэтому прогресс не показывается.")
+
+    hide = st.checkbox("Скрыть курсы без связей (языки, физкультура, практики)", value=True, key="traj_hide")
+    codes = sorted(graph["nodes"], key=lambda x: (graph["nodes"][x]["semester"], x))
+    options = [""] + codes
+    if ss.get("traj_pick") not in options:
+        ss["traj_pick"] = ""
+    st.selectbox("Выбрать курс", options, key="traj_pick",
+                 format_func=lambda x: "— не выбран —" if not x else
+                 f"{x} · {graph['nodes'][x]['name']} (сем. {graph['nodes'][x]['semester']})")
+    pick = ss.get("traj_pick") or None
+    fig = graph_ui.trajectory_figure(graph, status, selected=pick, hide_isolated=hide)
+    st.plotly_chart(fig, width="stretch", key="traj_chart", on_select=_on_traj_click,
+                    selection_mode="points", config={"displayModeBar": False})
+
+    if pick:
+        n = graph["nodes"][pick]
+        rel = db_graph.relations(graph, pick)
+        with st.container(border=True):
+            st.markdown(f"**{pick} — {n['name']}**  \n{n['credits']} кредитов · {n['semester']} семестр"
+                        + (f" · статус: {db_graph.STATUS_LABELS[status[pick]]}" if status[pick] != "plain" else ""))
+            cols = st.columns(2)
+            with cols[0]:
+                st.markdown("**Нужно пройти до этого курса**")
+                if not rel["direct_before"]:
+                    st.caption("Пререквизитов нет — можно начинать.")
+                for x in rel["direct_before"]:
+                    st.button(f"← {x} · {graph['nodes'][x]['name']}", key=f"pre_{x}", on_click=_jump,
+                              args=("traj_pick", x))
+                deeper = rel["all_before"] - set(rel["direct_before"])
+                if deeper:
+                    st.caption("Ещё глубже по цепочке: " + ", ".join(sorted(deeper)))
+            with cols[1]:
+                st.markdown("**Этот курс открывает**")
+                if not rel["direct_after"]:
+                    st.caption("Дальше по плану ничего не открывает.")
+                for x in rel["direct_after"]:
+                    st.button(f"{x} · {graph['nodes'][x]['name']} →", key=f"nxt_{x}", on_click=_jump,
+                              args=("traj_pick", x))
+                later = rel["all_after"] - set(rel["direct_after"])
+                if later:
+                    st.caption("Дальше по цепочке: " + ", ".join(sorted(later)))
+            where = q(f"where_{pick}", db_graph.course_programs, pick, default=[])
+            if len(where) > 1:
+                st.caption("Курс есть в программах: " + "; ".join(
+                    f"{w['program_code']} (сем. {w['semester']})" for w in where))
+
+    with st.expander("Сравнить два курса"):
+        ca, cb = st.columns(2)
+        fmt = lambda x: f"{x} · {graph['nodes'][x]['name']}"
+        a = ca.selectbox("Курс A", codes, key="cmp_a", format_func=fmt)
+        b = cb.selectbox("Курс B", codes, index=min(1, len(codes) - 1), key="cmp_b", format_func=fmt)
+        res = db_graph.compare(graph, a, b)
+        if res["kind"] == "same":
+            st.info("Выбран один и тот же курс.")
+        elif res["kind"] in ("a_before_b", "b_before_a"):
+            first, second = (a, b) if res["kind"] == "a_before_b" else (b, a)
+            st.success(f"{first} нужно пройти до {second}. Цепочка: {_chain_text(graph, res['path'])}.")
+        elif res["kind"] == "related":
+            st.info("Прямой цепочки между курсами нет, но они пересекаются.")
+        else:
+            st.warning("В этой программе курсы не связаны друг с другом.")
+        if res.get("common_before"):
+            st.write("Общие предшественники: " + ", ".join(res["common_before"]))
+        if res.get("common_after"):
+            st.write("Общее продолжение: " + ", ".join(res["common_after"]))
+
+
+def p_student_trajectory():
+    back_bar("← Назад", "student_home")
+    render_trajectory(ss.user["student_id"])
+
+
+def p_instructor_trajectory():
+    back_bar("← Назад", "instructor_home")
+    render_trajectory(None)
+
+
+def _on_sim_click():
+    sid = graph_ui.picked(ss.get("sim_chart"))
+    if sid is not None:
+        ss["sim_pick"] = sid
+
+
+def _category_text(s, partners, result):
+    cat = s["category"]
+    if cat == "own":
+        return "Работа не похожа ни на одну другую и на эталон ИИ — похоже, сделана самостоятельно."
+    if cat == "notext":
+        return "В файле слишком мало текста (или текст не извлёкся), сравнить нечего."
+    parts = []
+    if cat in ("copy", "both"):
+        close = [f"{n} ({round(sc * 100)}%)" for n, sc, _sid in partners if sc >= result["copy_threshold"]]
+        parts.append("Высокое сходство с работами: " + ", ".join(close) + ".")
+    if cat in ("ai", "both"):
+        parts.append(f"Похоже на эталонный ответ ИИ: {round(s['ai_score'] * 100)}%.")
+    return " ".join(parts)
+
+
+def _reference_panel(ins, aid, ref, can_edit):
+    if ref is None:
+        st.info("Эталонного ответа ИИ пока нет, поэтому метка «похоже на ИИ» не работает.")
+    src = {"claude": "Claude", "demo": "учебный пример", "teacher": "преподаватель"}
+    with st.expander("Эталонный ответ ИИ" + (f" (источник: {src.get(ref['source'], ref['source'])})" if ref else "")):
+        if ref:
+            st.write(ref["body"])
+        st.caption("Работы, похожие на этот текст, получают метку «похоже на ответ ИИ». Это эвристика, а не доказательство.")
+        c1, c2 = st.columns(2)
+        if c1.button("Создать эталон через Claude" if not ref else "Создать заново через Claude",
+                     key=f"ref_gen_{aid}", disabled=not can_edit):
+            try:
+                with st.spinner("Claude пишет эталонный ответ…"):
+                    db_similarity.generate_reference(ins["instructor_id"], aid)
+            except Exception as exc:
+                show_error(exc)
+            else:
+                flash("success", "Эталон создан.")
+                refresh()
+        with st.form(f"ref_form_{aid}"):
+            own_text = st.text_area("Или вставь свой эталон", height=120)
+            if st.form_submit_button("Сохранить мой эталон", disabled=not can_edit):
+                try:
+                    db_similarity.save_reference(ins["instructor_id"], aid, own_text, "teacher")
+                except Exception as exc:
+                    show_error(exc)
+                else:
+                    flash("success", "Эталон сохранён.")
+                    refresh()
+
+
+def _student_panel(ins, result, sid, can_edit):
+    by_id = {x["student_id"]: x for x in result["students"]}
+    s = by_id[sid]
+    d = q(f"sub_{s['submission_id']}", db_similarity.submission_detail, ins["instructor_id"], s["submission_id"])
+    if d is None:
+        return
+    partners = sorted(
+        [(by_id[p["b" if p["a"] == sid else "a"]]["name"], p["score"], p["b" if p["a"] == sid else "a"])
+         for p in result["pairs"] if sid in (p["a"], p["b"]) and p["score"] >= 0.25],
+        key=lambda t: -t[1])
+    with st.container(border=True):
+        st.markdown(f"**{s['name']}** (ID {sid}) · {s['file_name']} · сдано {fmt_dt(s['submitted_at'])}")
+        st.write(_category_text(s, partners, result))
+        if partners:
+            st.caption("Перейти к студенту со схожей работой:")
+            for n, sc, other in partners:
+                st.button(f"→ {n} · {round(sc * 100)}%", key=f"jump_{sid}_{other}", on_click=_jump,
+                          args=("sim_pick", other))
+        file_button("Скачать работу", f"dl_sim_{s['submission_id']}", db_files.open_submission,
+                    "instructor", ins["instructor_id"], s["submission_id"], file_name=s["file_name"])
+        if d["preview"]:
+            with st.expander("Текст работы (начало)"):
+                st.text(d["preview"])
+        st.markdown("**Комментарии преподавателя**")
+        comments = q(f"cmts_{s['submission_id']}", db_similarity.list_comments, ins["instructor_id"],
+                     s["submission_id"], default=[])
+        if not comments:
+            st.caption("Пока нет комментариев.")
+        for cm in comments:
+            st.markdown(f'<div class="detail"><b>{esc(cm["author"])}</b> · {esc(fmt_dt(cm["created_at"]))}'
+                        f'<br>{esc(cm["body"])}</div>', unsafe_allow_html=True)
+        with st.form(f"cmt_form_{s['submission_id']}", clear_on_submit=True):
+            text = st.text_area("Новый комментарий (студент увидит его в своих домашках)", height=90)
+            sent = st.form_submit_button("Отправить комментарий", type="primary", disabled=not can_edit)
+        if sent:
+            try:
+                db_similarity.add_comment(ins["instructor_id"], s["submission_id"], text)
+            except Exception as exc:
+                show_error(exc)
+            else:
+                flash("success", "Комментарий отправлен.")
+                refresh()
+
+
+def p_instructor_graph():
+    ins = ss.user
+    back_bar("← Назад", "instructor_home")
+    wide_page()
+    title("Граф домашних работ")
+    subtitle("Фиолетовые — работают самостоятельно, красные — списали друг у друга, синие — работа похожа на ответ "
+             "ИИ. Это сходство текстов, а не доказательство: решение принимает преподаватель.", gray=True)
+    code, can_edit, status = _instructor_course_picker("sim_course")
+    if code is None:
+        return
+    items = q(f"asg_{code}", db_files.list_course_assignments, ins["instructor_id"], code, default=[])
+    if not items:
+        subtitle("Заданий по этому курсу пока нет.", gray=True)
+        return
+    idx = st.selectbox("Задание", range(len(items)), key=f"sim_asg_{code}",
+                       format_func=lambda i: f"{items[i]['title']} · сдали {items[i]['submitted']}")
+    a = items[idx]
+    aid = a["assignment_id"]
+    if ss.get("sim_loaded") != aid:
+        ss["sim_loaded"] = aid
+        ss["sim_pick"] = ""
+    with st.expander("Пороги сходства"):
+        copy_thr = st.slider("«Списали друг у друга» — от, %", 20, 90, 40, key="sim_copy") / 100
+        ai_thr = st.slider("«Похоже на ответ ИИ» — от, %", 10, 90, 30, key="sim_ai") / 100
+
+    result = q(f"sim_{aid}_{copy_thr}_{ai_thr}", db_similarity.analyze, ins["instructor_id"], aid,
+               copy_thr, ai_thr)
+    if result is None:
+        return
+    _reference_panel(ins, aid, result["reference"], can_edit)
+    studs = result["students"]
+    if not studs:
+        st.info("По этому заданию ещё никто не сдал работу.")
+        return
+    cnt = {}
+    for x in studs:
+        cnt[x["category"]] = cnt.get(x["category"], 0) + 1
+    badge(" · ".join(f"{graph_ui.CAT_LABELS[k_]}: {v}" for k_, v in cnt.items()))
+
+    pick = ss.get("sim_pick")
+    valid = {x["student_id"] for x in studs} | {"AI", ""}
+    if pick not in valid:
+        pick = ss["sim_pick"] = ""
+    st.plotly_chart(graph_ui.similarity_figure(result, selected=pick if isinstance(pick, int) else None),
+                    width="stretch", key="sim_chart", on_select=_on_sim_click,
+                    selection_mode="points", config={"displayModeBar": False})
+    options = ["", "AI"] + [x["student_id"] for x in studs]
+    names = {x["student_id"]: x["name"] for x in studs}
+    st.selectbox("Открыть работу студента", options, key="sim_pick",
+                 format_func=lambda v: "— не выбран —" if v == "" else
+                 ("ИИ-агент (эталон)" if v == "AI" else f"{names[v]} (ID {v})"))
+    pick = ss.get("sim_pick")
+    if pick == "AI":
+        with st.container(border=True):
+            st.markdown("**ИИ-агент (эталон)**")
+            st.write(result["reference"]["body"] if result["reference"] else "Эталона пока нет.")
+            near = sorted([x for x in studs if x["ai_score"] >= 0.1], key=lambda x: -x["ai_score"])
+            if near:
+                st.caption("Сходство работ с эталоном:")
+                for x in near:
+                    st.button(f"→ {x['name']} · {round(x['ai_score'] * 100)}%", key=f"ai_jump_{x['student_id']}",
+                              on_click=_jump, args=("sim_pick", x["student_id"]))
+    elif pick != "":
+        _student_panel(ins, result, pick, can_edit)
+    if result["pairs"]:
+        with st.expander("Все пары со сходством от 25%"):
+            rows = [(names[p["a"]], names[p["b"]], f"{round(p['score'] * 100)}%")
+                    for p in result["pairs"] if p["score"] >= 0.25]
+            grid_table(["Студент", "Студент", "Сходство"], rows)
+
+
 PAGES = {
     "login": p_login,
     "student_home": p_student_home, "student_info": p_student_info, "student_grades": p_student_grades,
     "student_materials": p_student_materials, "student_homework": p_student_homework,
     "student_finance": p_student_finance, "student_search": p_student_search,
+    "student_trajectory": p_student_trajectory, "instructor_trajectory": p_instructor_trajectory,
+    "instructor_graph": p_instructor_graph,
     "instructor_search": p_instructor_search, "it_assistant": p_it_assistant,
     "acc_assistant": p_acc_assistant,
     "student_schedule": p_student_schedule, "student_register": p_student_register,
