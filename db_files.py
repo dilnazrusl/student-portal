@@ -38,7 +38,7 @@ def _insert_file(cur, kind, name, data, role, uid):
             """,
             (kind, name, ctype, len(data), stored["storage_backend"], stored["storage_key"],
              content, role, uid,
-             doc_text.extract_text(name, data) if kind == "material" else None),
+             doc_text.extract_text(name, data) if kind in ("material", "homework") else None),
         )
         return cur.fetchone()[0], stored
     except Exception:
